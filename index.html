@@ -15,6 +15,8 @@
   #local { position: absolute; top: calc(env(safe-area-inset-top) + 12px); right: 12px;
     width: 96px; height: 128px; object-fit: cover; border-radius: 10px;
     border: 2px solid #333; background: #222; transform: scaleX(-1); }
+  #camOffNote { position: absolute; inset: 0; display: none; align-items: center;
+    justify-content: center; background: #000; color: #888; font-size: 18px; }
   #bar { position: absolute; left: 0; right: 0; bottom: calc(env(safe-area-inset-bottom) + 20px);
     display: flex; justify-content: center; gap: 18px; }
   .round { width: 64px; height: 64px; border-radius: 50%; border: none; font-size: 15px;
@@ -51,10 +53,12 @@
 
 <div id="stage">
   <video id="remote" autoplay playsinline></video>
+  <div id="camOffNote">對方鏡頭已關閉</div>
   <video id="local" autoplay playsinline muted></video>
   <div id="status">連線中…</div>
   <div id="bar">
     <button id="micBtn" class="round">麥克風<br>開</button>
+    <button id="camBtn" class="round">鏡頭<br>開</button>
     <button id="endBtn" class="round end">結束</button>
   </div>
 </div>
@@ -63,10 +67,12 @@
 <script>
 // 省電設定：低解析度、低格數、低位元率
 const VIDEO = { width: { ideal: 320 }, height: { ideal: 240 },
-                frameRate: { ideal: 12, max: 15 }, facingMode: "user" };
+                frameRate: { ideal: 8, max: 10 }, facingMode: "user" };
 const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-const MAX_VIDEO_BITRATE = 250000; // 250 kbps
-const MAX_FPS = 12;
+const MAX_VIDEO_BITRATE = 80000;  // 80 kbps
+const MAX_AUDIO_BITRATE = 24000;  // 24 kbps，講話夠清楚
+const MAX_FPS = 8;
+const SCALE_DOWN = 2;             // 傳出去時再縮小一半，約 160x120
 const ID_PREFIX = "studyvid-";
 
 const $ = (id) => document.getElementById(id);
@@ -96,6 +102,20 @@ async function getMedia() {
   $("local").srcObject = localStream;
 }
 
+async function getVideoTrack() {
+  let s;
+  try { s = await navigator.mediaDevices.getUserMedia({ video: VIDEO }); }
+  catch (e) { s = await navigator.mediaDevices.getUserMedia({ video: true }); }
+  return s.getVideoTracks()[0];
+}
+
+function videoSender() {
+  const pc = call && call.peerConnection;
+  if (!pc) return null;
+  const t = pc.getTransceivers().find((t) => t.receiver.track && t.receiver.track.kind === "video");
+  return t ? t.sender : null;
+}
+
 function mediaErrorText(e) {
   switch (e.name) {
     case "NotAllowedError": case "SecurityError":
@@ -117,15 +137,20 @@ function randomId() {
   return Array.from(a, (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 10);
 }
 
-// 連上後壓低傳送的位元率與格數
+// 連上後壓低傳送的解析度、位元率與格數
 async function limitSender(pc) {
   for (const sender of pc.getSenders()) {
-    if (!sender.track || sender.track.kind !== "video") continue;
+    if (!sender.track) continue;
     const params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    params.encodings[0].maxBitrate = MAX_VIDEO_BITRATE;
-    params.encodings[0].maxFramerate = MAX_FPS;
-    params.degradationPreference = "maintain-framerate";
+    const enc = params.encodings[0];
+    if (sender.track.kind === "video") {
+      enc.maxBitrate = MAX_VIDEO_BITRATE;
+      enc.maxFramerate = MAX_FPS;
+      enc.scaleResolutionDownBy = SCALE_DOWN;
+    } else {
+      enc.maxBitrate = MAX_AUDIO_BITRATE;
+    }
     try { await sender.setParameters(params); } catch (e) { console.warn(e); }
   }
 }
@@ -140,6 +165,11 @@ function attachCall(c) {
   enterStage();
   c.on("stream", (remoteStream) => {
     $("remote").srcObject = remoteStream;
+    const rv = remoteStream.getVideoTracks()[0];
+    if (rv) {
+      rv.onmute = () => $("camOffNote").style.display = "flex";
+      rv.onunmute = () => $("camOffNote").style.display = "none";
+    }
     $("status").textContent = "已連線";
     setTimeout(() => $("status").style.display = "none", 2000);
     limitSender(c.peerConnection);
@@ -211,6 +241,37 @@ $("micBtn").onclick = () => {
   $("micBtn").innerHTML = "麥克風<br>" + (track.enabled ? "開" : "關");
   $("micBtn").classList.toggle("off", !track.enabled);
 };
+
+// 關鏡頭時直接停止相機、不傳畫面，最省電省網路
+let camBusy = false;
+$("camBtn").onclick = async () => {
+  if (camBusy || !localStream) return;
+  camBusy = true;
+  const sender = videoSender();
+  const current = localStream.getVideoTracks()[0];
+  try {
+    if (current) {
+      if (sender) await sender.replaceTrack(null);
+      current.stop();
+      localStream.removeTrack(current);
+      $("local").style.visibility = "hidden";
+      setCamBtn(false);
+    } else {
+      const track = await getVideoTrack();
+      localStream.addTrack(track);
+      $("local").srcObject = localStream;
+      $("local").style.visibility = "visible";
+      if (sender) { await sender.replaceTrack(track); limitSender(call.peerConnection); }
+      setCamBtn(true);
+    }
+  } catch (e) { console.error(e); }
+  camBusy = false;
+};
+
+function setCamBtn(on) {
+  $("camBtn").innerHTML = "鏡頭<br>" + (on ? "開" : "關");
+  $("camBtn").classList.toggle("off", !on);
+}
 
 $("endBtn").onclick = () => endCall("已結束通話");
 </script>
