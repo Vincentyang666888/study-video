@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111111">
+<title>讀書視訊</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #111; color: #eee;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", sans-serif; }
+  #stage { position: fixed; inset: 0; display: none; }
+  #remote { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #local { position: absolute; top: calc(env(safe-area-inset-top) + 12px); right: 12px;
+    width: 96px; height: 128px; object-fit: cover; border-radius: 10px;
+    border: 2px solid #333; background: #222; transform: scaleX(-1); }
+  #bar { position: absolute; left: 0; right: 0; bottom: calc(env(safe-area-inset-bottom) + 20px);
+    display: flex; justify-content: center; gap: 18px; }
+  .round { width: 64px; height: 64px; border-radius: 50%; border: none; font-size: 15px;
+    color: #fff; background: #3a3a3c; }
+  .round.off { background: #fff; color: #111; }
+  .round.end { background: #e5483f; }
+  #status { position: absolute; top: calc(env(safe-area-inset-top) + 12px); left: 12px;
+    padding: 6px 10px; border-radius: 8px; background: rgba(0,0,0,.55); font-size: 14px; }
+  #home { max-width: 420px; margin: 0 auto; padding: 48px 24px; text-align: center; }
+  h1 { font-size: 26px; margin: 0 0 8px; }
+  p { color: #aaa; line-height: 1.6; }
+  .big { width: 100%; padding: 16px; margin-top: 16px; border: none; border-radius: 12px;
+    font-size: 18px; background: #0a84ff; color: #fff; }
+  .big.secondary { background: #3a3a3c; }
+  #linkBox { display: none; margin-top: 20px; }
+  #link { width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #444;
+    background: #1c1c1e; color: #eee; font-size: 14px; }
+  #err { color: #ff6b6b; margin-top: 16px; }
+</style>
+</head>
+<body>
+
+<div id="home">
+  <h1>讀書視訊</h1>
+  <p id="intro">一對一、低畫質、省電的視訊。<br>建立房間後把連結傳給對方。</p>
+  <button id="startBtn" class="big">建立房間</button>
+  <div id="linkBox">
+    <input id="link" readonly>
+    <button id="shareBtn" class="big secondary">傳送連結</button>
+    <p>等對方打開連結…</p>
+  </div>
+  <div id="err"></div>
+</div>
+
+<div id="stage">
+  <video id="remote" autoplay playsinline></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="status">連線中…</div>
+  <div id="bar">
+    <button id="micBtn" class="round">麥克風<br>開</button>
+    <button id="endBtn" class="round end">結束</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script>
+// 省電設定：低解析度、低格數、低位元率
+const VIDEO = { width: { ideal: 320 }, height: { ideal: 240 },
+                frameRate: { ideal: 12, max: 15 }, facingMode: "user" };
+const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+const MAX_VIDEO_BITRATE = 250000; // 250 kbps
+const MAX_FPS = 12;
+const ID_PREFIX = "studyvid-";
+
+const $ = (id) => document.getElementById(id);
+const room = new URLSearchParams(location.search).get("room");
+let peer, call, localStream;
+
+if (room) {
+  $("intro").innerHTML = "朋友邀請你一起讀書。";
+  $("startBtn").textContent = "加入視訊";
+}
+
+function showError(msg) { $("err").textContent = msg; }
+
+async function getMedia() {
+  localStream = await navigator.mediaDevices.getUserMedia({ video: VIDEO, audio: AUDIO });
+  $("local").srcObject = localStream;
+}
+
+function randomId() {
+  const a = new Uint8Array(6);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 10);
+}
+
+// 連上後壓低傳送的位元率與格數
+async function limitSender(pc) {
+  for (const sender of pc.getSenders()) {
+    if (!sender.track || sender.track.kind !== "video") continue;
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].maxBitrate = MAX_VIDEO_BITRATE;
+    params.encodings[0].maxFramerate = MAX_FPS;
+    params.degradationPreference = "maintain-framerate";
+    try { await sender.setParameters(params); } catch (e) { console.warn(e); }
+  }
+}
+
+function enterStage() {
+  $("home").style.display = "none";
+  $("stage").style.display = "block";
+}
+
+function attachCall(c) {
+  call = c;
+  enterStage();
+  c.on("stream", (remoteStream) => {
+    $("remote").srcObject = remoteStream;
+    $("status").textContent = "已連線";
+    setTimeout(() => $("status").style.display = "none", 2000);
+    limitSender(c.peerConnection);
+  });
+  c.on("close", () => endCall("對方已離開"));
+  c.on("error", () => endCall("連線中斷"));
+}
+
+function endCall(msg) {
+  if (localStream) localStream.getTracks().forEach((t) => t.stop());
+  if (call) call.close();
+  if (peer) peer.destroy();
+  $("stage").style.display = "none";
+  $("home").style.display = "block";
+  $("linkBox").style.display = "none";
+  $("startBtn").style.display = "block";
+  $("startBtn").textContent = "重新開始";
+  $("startBtn").onclick = () => location.href = location.pathname;
+  showError(msg || "");
+}
+
+async function host() {
+  await getMedia();
+  const id = randomId();
+  peer = new Peer(ID_PREFIX + id);
+  peer.on("open", () => {
+    const url = location.origin + location.pathname + "?room=" + id;
+    $("link").value = url;
+    $("startBtn").style.display = "none";
+    $("linkBox").style.display = "block";
+    if (!navigator.share) $("shareBtn").textContent = "複製連結";
+  });
+  peer.on("call", (c) => {
+    if (call) { c.close(); return; } // 只允許一對一
+    c.answer(localStream);
+    attachCall(c);
+  });
+  peer.on("error", (e) => showError("連線服務錯誤：" + e.type));
+}
+
+async function join() {
+  await getMedia();
+  peer = new Peer();
+  peer.on("open", () => attachCall(peer.call(ID_PREFIX + room, localStream)));
+  peer.on("error", (e) => {
+    if (e.type === "peer-unavailable") endCall("找不到這個房間，請請對方重新傳連結。");
+    else showError("連線服務錯誤：" + e.type);
+  });
+}
+
+$("startBtn").onclick = async () => {
+  showError("");
+  $("startBtn").disabled = true;
+  try { room ? await join() : await host(); }
+  catch (e) { showError("無法開啟相機或麥克風，請在設定中允許。"); console.error(e); }
+  $("startBtn").disabled = false;
+};
+
+$("shareBtn").onclick = async () => {
+  const url = $("link").value;
+  if (navigator.share) { try { await navigator.share({ title: "一起讀書", url }); } catch (_) {} }
+  else { await navigator.clipboard.writeText(url); $("shareBtn").textContent = "已複製"; }
+};
+
+$("micBtn").onclick = () => {
+  const track = localStream && localStream.getAudioTracks()[0];
+  if (!track) return;
+  track.enabled = !track.enabled;
+  $("micBtn").innerHTML = "麥克風<br>" + (track.enabled ? "開" : "關");
+  $("micBtn").classList.toggle("off", !track.enabled);
+};
+
+$("endBtn").onclick = () => endCall("已結束通話");
+</script>
+</body>
+</html>
