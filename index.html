@@ -81,8 +81,34 @@ if (room) {
 function showError(msg) { $("err").textContent = msg; }
 
 async function getMedia() {
-  localStream = await navigator.mediaDevices.getUserMedia({ video: VIDEO, audio: AUDIO });
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw Object.assign(new Error("no mediaDevices"), { name: "NoSupport" });
+  }
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ video: VIDEO, audio: AUDIO });
+  } catch (e) {
+    if (e.name === "NotAllowedError" || e.name === "SecurityError") throw e;
+    // 有些相機不支援指定的解析度或格數：改用預設再降畫質
+    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    try { await localStream.getVideoTracks()[0].applyConstraints(
+      { width: 320, height: 240, frameRate: MAX_FPS }); } catch (_) {}
+  }
   $("local").srcObject = localStream;
+}
+
+function mediaErrorText(e) {
+  switch (e.name) {
+    case "NotAllowedError": case "SecurityError":
+      return "相機或麥克風被拒絕了。請在瀏覽器網址列允許相機和麥克風，並到 Mac「系統設定 → 隱私權與安全性 → 相機 / 麥克風」打開你的瀏覽器，然後重新整理。";
+    case "NotFoundError": case "OverconstrainedError":
+      return "找不到可用的相機或麥克風。";
+    case "NotReadableError": case "AbortError":
+      return "相機正被其他 App 使用中（例如 LINE、FaceTime、Zoom），請先關掉再試。";
+    case "NoSupport":
+      return "這個瀏覽器不支援視訊，請用 Safari 或 Chrome 開啟。";
+    default:
+      return "無法開啟相機或麥克風（" + e.name + "）。";
+  }
 }
 
 function randomId() {
@@ -168,7 +194,7 @@ $("startBtn").onclick = async () => {
   showError("");
   $("startBtn").disabled = true;
   try { room ? await join() : await host(); }
-  catch (e) { showError("無法開啟相機或麥克風，請在設定中允許。"); console.error(e); }
+  catch (e) { showError(mediaErrorText(e)); console.error(e); }
   $("startBtn").disabled = false;
 };
 
